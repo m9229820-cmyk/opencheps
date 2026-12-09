@@ -23,5 +23,5 @@ public class Prefs {
     }
 
     public static int thinkMs(Context c) { return get(c).getInt(KEY_THINK_MS, 1500); }
-    public static int multiPv(Context c) { return get(c).getInt(KEY_MULTIPV, 3); }
+    public static int multiPv(Context c) { return get(c).getInt(KEY_MULTIPV, 1); }
 }
