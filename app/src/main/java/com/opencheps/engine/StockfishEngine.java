@@ -54,7 +54,7 @@ public class StockfishEngine {
         send("setoption name Move Overhead value 100");
         send("setoption name UCI_LimitStrength value false");
         send("setoption name Ponder value false");
-        setMultiPv(3);
+        setMultiPv(1);
         send("isready");
         waitFor("readyok", 6000);
         ready = true;
@@ -79,9 +79,19 @@ public class StockfishEngine {
         int[] cpByIdx = new int[multiPv + 1];
         boolean[] mateByIdx = new boolean[multiPv + 1];
 
-        String line;
-        while ((line = out.readLine()) != null) {
-            if (line.startsWith("bestmove")) break;
+        long deadline = System.currentTimeMillis() + Math.max(2500L, movetimeMs + 5000L);
+        boolean gotBestMove = false;
+        while (System.currentTimeMillis() < deadline) {
+            if (!out.ready()) {
+                Thread.sleep(8L);
+                continue;
+            }
+            String line = out.readLine();
+            if (line == null) break;
+            if (line.startsWith("bestmove")) {
+                gotBestMove = true;
+                break;
+            }
             if (!line.startsWith("info ") || !line.contains(" pv ")) continue;
             int idx = 1; int cp = 0; boolean mate = false;
             String[] tok = line.split("\\s+");
@@ -104,6 +114,20 @@ public class StockfishEngine {
                 mateByIdx[idx] = mate;
             }
         }
+        if (!gotBestMove) {
+            try { send("stop"); } catch (Exception ignored) {}
+            long stopDeadline = System.currentTimeMillis() + 1500L;
+            while (System.currentTimeMillis() < stopDeadline && !gotBestMove) {
+                if (out.ready()) {
+                    String line = out.readLine();
+                    if (line == null) break;
+                    if (line.startsWith("bestmove")) gotBestMove = true;
+                } else {
+                    Thread.sleep(8L);
+                }
+            }
+        }
+        if (!gotBestMove) throw new java.io.IOException("Stockfish search timed out");
         List<Pv> result = new ArrayList<>();
         for (int i = 1; i <= multiPv; i++) {
             if (bestByIdx[i] != null) result.add(new Pv(bestByIdx[i], cpByIdx[i], mateByIdx[i]));
