@@ -99,9 +99,14 @@ public final class MoveReconstructor {
             for (int f = 0; f < 8; f++) {
                 char e = empty(expected[r][f]), o = empty(observed[r][f]);
                 if ((e == '.') != (o == '.')) return null;
-                if (e == '.' || touched[r][f] || e == o) continue;
+                if (e == '.' || e == o) continue;
+                // Keep a small preference for the destination label, but do
+                // not reject a legal source-to-destination match just because
+                // the visual classifier confused two piece types.
+                boolean movingSquare = touched[r][f];
                 labelPenalty += Character.isUpperCase(e) == Character.isUpperCase(o)
-                        ? 0.10 : 1.25;
+                        ? (movingSquare ? 0.05 : 0.10)
+                        : (movingSquare ? 0.35 : 1.25);
             }
         }
         // Prefer a single move when both explanations fit equally well.
