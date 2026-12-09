@@ -36,7 +36,7 @@ import com.opencheps.util.Prefs;
 import com.opencheps.util.Side;
 import com.opencheps.vision.BoardDetector;
 import com.opencheps.vision.FenBuilder;
-import com.opencheps.vision.MoveAnalyzer;
+import com.opencheps.vision.MoveReconstructor;
 import com.opencheps.vision.PieceClassifier;
 
 import java.nio.ByteBuffer;
@@ -316,44 +316,49 @@ public class ScreenCaptureService extends Service {
                 return;
             }
 
-            MoveAnalyzer.Result m = MoveAnalyzer.analyze(confirmedGrid, grid);
-            Log.i(TAG, "Move attempt: kind=" + m.kind + " mover=" + m.mover
-                    + " changes=" + m.changeCount);
+            MoveReconstructor.Result reconstructed = MoveReconstructor.reconstruct(
+                    confirmedGrid, grid, observedStm, classifier.bootstrapSide());
 
-            if (m.kind == MoveAnalyzer.Kind.UNKNOWN || m.mover == null) {
+            if (reconstructed == null) {
+                // Never keep showing a move calculated for an old position after
+                // the board visibly changed but could not be reconstructed safely.
                 if (candidateRepeats >= 5) {
-                    char[][] forced = forceValidGrid(grid);
-                    if (forced != null) {
-                        confirmedGrid = forced;
-                        classifier.commitConfirmed(confirmedGrid, bmp, board);
-                        observedStm = userSide;
-                        candidateGrid = null;
-                        candidateRepeats = 0;
-                        panelStatus("Forced re-sync");
-                        if (observedStm == userSide) queryEngineAndRender(board, bmp);
-                    } else {
-                        panelStatus("Position unclear · " + m.changeCount + " changed");
-                    }
+                    OverlayService.clearArrowsOnly();
+                    currentArrows.clear();
+                    lastDisplayedArrowFen = "";
+                    panelEval("");
+                    panelStatus("Position unclear · arrows hidden · recalibrate if needed");
+                    candidateGrid = null;
+                    candidateRepeats = 0;
                 } else {
-                    panelStatus("Unclear change · " + m.changeCount + " sq");
+                    panelStatus("Checking move · " + candidateRepeats + "/5");
                 }
                 return;
             }
 
-            FenBuilder.Validation v = FenBuilder.validate(
-                    classifier.bootstrapSide() == Side.BLACK ? FenBuilder.flip(grid) : grid);
-            if (!v.ok) {
-                panelStatus("Position invalid (" + v.reason + ") · keeping previous");
+            char[][] nextGrid = reconstructed.grid;
+            FenBuilder.Validation validation = FenBuilder.validate(
+                    classifier.bootstrapSide() == Side.BLACK
+                            ? FenBuilder.flip(nextGrid) : nextGrid);
+            if (!validation.ok) {
+                OverlayService.clearArrowsOnly();
+                currentArrows.clear();
+                lastDisplayedArrowFen = "";
+                panelEval("");
+                panelStatus("Position rejected (" + validation.reason + ")");
+                candidateGrid = null;
+                candidateRepeats = 0;
                 return;
             }
 
-            confirmedGrid = grid;
+            confirmedGrid = nextGrid;
             classifier.commitConfirmed(confirmedGrid, bmp, board);
-            observedStm = m.mover == Side.WHITE ? Side.BLACK : Side.WHITE;
+            observedStm = reconstructed.nextToMove;
             candidateGrid = null;
             candidateRepeats = 0;
 
-            panelStatus(m.mover + " played " + m.kind);
+            panelStatus("Move confirmed · " + reconstructed.plies + " ply"
+                    + (reconstructed.plies == 1 ? "" : "ies"));
 
             if (observedStm == userSide) {
                 queryEngineAndRender(board, bmp);
@@ -361,8 +366,8 @@ public class ScreenCaptureService extends Service {
                 OverlayService.clearArrowsOnly();
                 currentArrows.clear();
                 lastDisplayedArrowFen = "";
-                panelStatus(observedStm + "'s turn — waiting");
                 panelEval("");
+                panelStatus(observedStm + "'s turn — waiting");
             }
         } catch (Exception e) {
             Log.w(TAG, "loop iter failed: " + e.getMessage(), e);
