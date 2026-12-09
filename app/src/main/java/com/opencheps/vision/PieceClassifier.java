@@ -28,8 +28,9 @@ public class PieceClassifier {
     private float occupiedEdgeMin;
     private float pieceColorThreshold;
     private float frameChangeThreshold;
-    private float whitePieceLumAvg;
-    private float blackPieceLumAvg;
+    private final float[] emptySquareLum = new float[2];
+    private float whitePieceLumDeltaAvg;
+    private float blackPieceLumDeltaAvg;
     private boolean trained;
     private Side bootstrapSide;
 
@@ -92,17 +93,33 @@ public class PieceClassifier {
         labels = map;
         bootstrapSide = side;
 
-        float whiteSum = 0; int whiteN = 0;
-        float blackSum = 0; int blackN = 0;
+        // Learn the empty-board luminance independently for both square colours.
+        // This removes the old classifier's bias toward light/dark backgrounds.
+        float[] emptySum = new float[2];
+        int[] emptyN = new int[2];
+        for (int r = 2; r <= 5; r++) {
+            for (int f = 0; f < 8; f++) {
+                int parity = (r + f) & 1;
+                emptySum[parity] += samples[r * 8 + f].meanLum;
+                emptyN[parity]++;
+            }
+        }
+        for (int p = 0; p < 2; p++) {
+            emptySquareLum[p] = emptyN[p] == 0 ? 0.5f : emptySum[p] / emptyN[p];
+        }
+
+        float whiteDeltaSum = 0; int whiteN = 0;
+        float blackDeltaSum = 0; int blackN = 0;
         for (int i = 0; i < 64; i++) {
             char c = labels[i];
             if (c == '.') continue;
-            float lum = samples[i].meanLum;
-            if (Character.isUpperCase(c)) { whiteSum += lum; whiteN++; }
-            else                          { blackSum += lum; blackN++; }
+            int parity = ((i / 8) + (i % 8)) & 1;
+            float delta = samples[i].meanLum - emptySquareLum[parity];
+            if (Character.isUpperCase(c)) { whiteDeltaSum += delta; whiteN++; }
+            else                          { blackDeltaSum += delta; blackN++; }
         }
-        whitePieceLumAvg = whiteN > 0 ? whiteSum / whiteN : 0.7f;
-        blackPieceLumAvg = blackN > 0 ? blackSum / blackN : 0.3f;
+        whitePieceLumDeltaAvg = whiteN > 0 ? whiteDeltaSum / whiteN : 0.12f;
+        blackPieceLumDeltaAvg = blackN > 0 ? blackDeltaSum / blackN : -0.12f;
 
         previousFrame = samples;
         previousLabels = new char[64];
@@ -190,8 +207,10 @@ public class PieceClassifier {
     private char classifyOne(SquareSampler.Sample s, int r, int f) {
         if (s.edgeEnergy < pieceColorThreshold) return '.';
 
-        float distWhite = Math.abs(s.meanLum - whitePieceLumAvg);
-        float distBlack = Math.abs(s.meanLum - blackPieceLumAvg);
+        int parity = (r + f) & 1;
+        float pieceContrast = s.meanLum - emptySquareLum[parity];
+        float distWhite = Math.abs(pieceContrast - whitePieceLumDeltaAvg);
+        float distBlack = Math.abs(pieceContrast - blackPieceLumDeltaAvg);
         boolean isWhitePiece = distWhite < distBlack;
 
         boolean light = ((r + f) & 1) == 0;
@@ -207,6 +226,114 @@ public class PieceClassifier {
             if (d < best) { best = d; bestC = tc; }
         }
         return bestC;
+    }
+
+
+    private static final int STATE_MAGIC = 0x4F435031;
+
+    /** Saves the visual templates and the last confirmed frame for safe mid-game resume. */
+    public synchronized boolean saveState(java.io.File file) {
+        if (!trained || templates == null || previousFrame == null
+                || labels == null || previousLabels == null || bootstrapSide == null) return false;
+        java.io.File parent = file.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) return false;
+        java.io.File tmp = new java.io.File(file.getAbsolutePath() + ".tmp");
+        try (java.io.DataOutputStream out = new java.io.DataOutputStream(
+                new java.io.BufferedOutputStream(new java.io.FileOutputStream(tmp)))) {
+            out.writeInt(STATE_MAGIC);
+            out.writeInt(bootstrapSide.ordinal());
+            out.writeFloat(emptyEdgeMax);
+            out.writeFloat(occupiedEdgeMin);
+            out.writeFloat(pieceColorThreshold);
+            out.writeFloat(frameChangeThreshold);
+            out.writeFloat(emptySquareLum[0]);
+            out.writeFloat(emptySquareLum[1]);
+            out.writeFloat(whitePieceLumDeltaAvg);
+            out.writeFloat(blackPieceLumDeltaAvg);
+            for (char c : labels) out.writeChar(c);
+            for (char c : previousLabels) out.writeChar(c);
+            writeSamples(out, templates);
+            writeSamples(out, previousFrame);
+            out.flush();
+        } catch (Exception e) {
+            tmp.delete();
+            Log.w(TAG, "save classifier state failed", e);
+            return false;
+        }
+        if (file.exists() && !file.delete()) { tmp.delete(); return false; }
+        if (!tmp.renameTo(file)) { tmp.delete(); return false; }
+        return true;
+    }
+
+    /** Restores a previously calibrated model; returns false for missing or invalid state. */
+    public synchronized boolean restoreState(java.io.File file) {
+        reset();
+        if (file == null || !file.isFile()) return false;
+        try (java.io.DataInputStream in = new java.io.DataInputStream(
+                new java.io.BufferedInputStream(new java.io.FileInputStream(file)))) {
+            if (in.readInt() != STATE_MAGIC) return false;
+            int side = in.readInt();
+            if (side < 0 || side >= Side.values().length) return false;
+            bootstrapSide = Side.values()[side];
+            emptyEdgeMax = in.readFloat();
+            occupiedEdgeMin = in.readFloat();
+            pieceColorThreshold = in.readFloat();
+            frameChangeThreshold = in.readFloat();
+            emptySquareLum[0] = in.readFloat();
+            emptySquareLum[1] = in.readFloat();
+            whitePieceLumDeltaAvg = in.readFloat();
+            blackPieceLumDeltaAvg = in.readFloat();
+            labels = new char[64];
+            previousLabels = new char[64];
+            for (int i = 0; i < 64; i++) labels[i] = in.readChar();
+            for (int i = 0; i < 64; i++) previousLabels[i] = in.readChar();
+            templates = readSamples(in);
+            previousFrame = readSamples(in);
+            if (templates == null || previousFrame == null) {
+                reset();
+                return false;
+            }
+            trained = true;
+            return true;
+        } catch (Exception e) {
+            reset();
+            Log.w(TAG, "restore classifier state failed", e);
+            return false;
+        }
+    }
+
+    private static void writeSamples(java.io.DataOutputStream out,
+                                     SquareSampler.Sample[] samples) throws java.io.IOException {
+        out.writeBoolean(samples != null);
+        if (samples == null) return;
+        if (samples.length != 64) throw new java.io.IOException("invalid sample count");
+        for (SquareSampler.Sample s : samples) {
+            if (s == null || s.feature == null || s.feature.length != SquareSampler.N * SquareSampler.N)
+                throw new java.io.IOException("invalid sample");
+            for (float v : s.feature) out.writeFloat(v);
+            out.writeFloat(s.meanR);
+            out.writeFloat(s.meanG);
+            out.writeFloat(s.meanB);
+            out.writeFloat(s.meanLum);
+            out.writeFloat(s.edgeEnergy);
+        }
+    }
+
+    private static SquareSampler.Sample[] readSamples(java.io.DataInputStream in)
+            throws java.io.IOException {
+        if (!in.readBoolean()) return null;
+        SquareSampler.Sample[] samples = new SquareSampler.Sample[64];
+        for (int i = 0; i < samples.length; i++) {
+            float[] feature = new float[SquareSampler.N * SquareSampler.N];
+            for (int j = 0; j < feature.length; j++) feature[j] = in.readFloat();
+            float r = in.readFloat();
+            float g = in.readFloat();
+            float b = in.readFloat();
+            float lum = in.readFloat();
+            float edge = in.readFloat();
+            samples[i] = new SquareSampler.Sample(feature, r, g, b, lum, edge);
+        }
+        return samples;
     }
 
     public synchronized void reset() {

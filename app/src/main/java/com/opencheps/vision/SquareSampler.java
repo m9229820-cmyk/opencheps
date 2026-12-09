@@ -65,7 +65,13 @@ public class SquareSampler {
         }
         edge /= (N - 2) * (N - 2);
 
-        return new Sample(lumGrid, mR, mG, mB, meanLum, (float) Math.sqrt(edge));
+        // Compare piece silhouettes relative to the square's own mean luminance.
+        // This makes templates more robust across light/dark squares and themes.
+        float[] normalizedFeature = new float[N * N];
+        for (int i = 0; i < normalizedFeature.length; i++) {
+            normalizedFeature[i] = lumGrid[i] - meanLum;
+        }
+        return new Sample(normalizedFeature, mR, mG, mB, meanLum, (float) Math.sqrt(edge));
     }
 
     public static float lumDistance(float[] a, float[] b) {

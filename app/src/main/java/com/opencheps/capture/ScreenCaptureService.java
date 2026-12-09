@@ -19,6 +19,8 @@ import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.PowerManager;
+import android.os.SystemClock;
 import android.os.IBinder;
 import android.util.DisplayMetrics;
 import android.util.Log;
@@ -36,10 +38,17 @@ import com.opencheps.util.Prefs;
 import com.opencheps.util.Side;
 import com.opencheps.vision.BoardDetector;
 import com.opencheps.vision.FenBuilder;
-import com.opencheps.vision.MoveAnalyzer;
+import com.opencheps.vision.MoveReconstructor;
 import com.opencheps.vision.PieceClassifier;
 
 import java.nio.ByteBuffer;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.File;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -54,16 +63,21 @@ public class ScreenCaptureService extends Service {
     public static final String EXTRA_USER_SIDE   = "user_side";
     public static final String ACTION_STOP       = "com.opencheps.STOP";
 
-    private static final int[]   ARROW_COLORS = { 0xFF00C853, 0xFFFFB300, 0xFF29B6F6 };
-    private static final float[] ARROW_WIDTHS = { 18f, 13f, 10f };
-    private static final long    SAMPLE_PERIOD_MS = 500;
-    private static final int     LOST_BOARD_THRESHOLD = 8;
+    private static final int[]   ARROW_COLORS = { 0xFF24C982, 0xFFFFC45C, 0xFF58BDEB };
+    private static final float[] ARROW_WIDTHS = { 15f, 10f, 8f };
+    private static final long    SAMPLE_PERIOD_MS = 650;
+    private static final long    BOARD_RESCAN_INTERVAL_MS = 7000L;
+    private static final int     LOST_BOARD_THRESHOLD = 16;
+    private static final int     GAME_STATE_MAGIC = 0x4F434731;
 
     private MediaProjection projection;
     private VirtualDisplay   virtualDisplay;
     private ImageReader      reader;
     private HandlerThread    workerThread;
     private Handler          worker;
+    private PowerManager.WakeLock captureWakeLock;
+    private long nextBoardScanAt;
+    private int boardScanFailures;
 
     private StockfishEngine  engine;
     private boolean engineReady;
@@ -90,8 +104,19 @@ public class ScreenCaptureService extends Service {
     @Nullable @Override public IBinder onBind(Intent i) { return null; }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            stopSelf();
+        // MediaProjection consent data is one-shot. A sticky restart with a null
+        // Intent cannot recreate the capture session and used to crash here.
+        if (intent == null) {
+            Log.w(TAG, "Service restarted without MediaProjection consent; stopping safely");
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        if (ACTION_STOP.equals(intent.getAction())) {
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        if (workerThread != null || projection != null) {
+            Log.i(TAG, "Capture service already initialized; ignoring duplicate start");
             return START_NOT_STICKY;
         }
 
@@ -102,42 +127,64 @@ public class ScreenCaptureService extends Service {
         String sideStr = intent.getStringExtra(EXTRA_USER_SIDE);
         if (sideStr == null) sideStr = Prefs.userSide(this);
         userSide = "b".equals(sideStr) ? Side.BLACK : Side.WHITE;
+        if (data == null) {
+            Log.e(TAG, "Missing MediaProjection consent data");
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
 
         MediaProjectionManager mpm =
                 (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
         projection = mpm.getMediaProjection(resultCode, data);
         if (projection == null) {
             Log.e(TAG, "MediaProjection acquisition failed");
-            stopSelf();
+            stopSelf(startId);
             return START_NOT_STICKY;
         }
-        projection.registerCallback(new MediaProjection.Callback() {
-            @Override public void onStop() { stopSelf(); }
-        }, null);
+
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        if (pm != null) {
+            captureWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                    getPackageName() + ":OpenChepsCapture");
+            captureWakeLock.setReferenceCounted(false);
+            captureWakeLock.acquire();
+        }
 
         workerThread = new HandlerThread("oc-worker", Thread.NORM_PRIORITY);
         workerThread.start();
         worker = new Handler(workerThread.getLooper());
+        projection.registerCallback(new MediaProjection.Callback() {
+            @Override public void onStop() {
+                Log.w(TAG, "MediaProjection stopped by system");
+                stopSelf();
+            }
+        }, worker);
 
         engine = new StockfishEngine();
         classifier = new PieceClassifier();
+        boolean restored = restoreGameState();
 
         worker.post(() -> {
             try {
                 engine.start(getApplicationContext());
                 engineReady = true;
-                panelStatus("Engine ready · playing as " + userSide);
+                panelStatus(restored
+                        ? "Engine ready · restoring saved game"
+                        : "Engine ready · playing as " + userSide);
             } catch (Exception e) {
                 Log.e(TAG, "engine start failed", e);
-                panelStatus("Engine error: " + e.getMessage());
+                panelStatus("Engine error · retrying");
             }
         });
 
         setupVirtualDisplay();
         wirePanel();
-        worker.postDelayed(sampleLoop, 1000);
-        panelStatus("Starting as " + userSide);
-        return START_STICKY;
+        worker.postDelayed(sampleLoop, 700);
+        panelStatus(restored
+                ? "Saved game found · detecting current position"
+                : "Starting as " + userSide);
+        // Android must not replay an expired MediaProjection token after process death.
+        return START_NOT_STICKY;
     }
 
     private void wirePanel() {
@@ -190,6 +237,7 @@ public class ScreenCaptureService extends Service {
     }
 
     private void resetGameState() {
+        deleteSavedGameState();
         confirmedGrid = null;
         candidateGrid = null;
         candidateRepeats = 0;
@@ -231,7 +279,22 @@ public class ScreenCaptureService extends Service {
             img.close();
             img = null;
 
-            BoardDetector.Board board = BoardDetector.locate(bmp);
+            long now = SystemClock.uptimeMillis();
+            if (now >= nextBoardScanAt) {
+                BoardDetector.Board freshBoard = BoardDetector.locate(bmp);
+                nextBoardScanAt = now + BOARD_RESCAN_INTERVAL_MS;
+                if (freshBoard != null) {
+                    lastKnownBoard = freshBoard;
+                    boardScanFailures = 0;
+                } else if (lastKnownBoard != null) {
+                    boardScanFailures++;
+                    if (boardScanFailures >= 3) {
+                        lastKnownBoard = null;
+                        boardScanFailures = 0;
+                    }
+                }
+            }
+            BoardDetector.Board board = lastKnownBoard;
 
             if (board == null) {
                 lostBoardCount++;
@@ -270,6 +333,7 @@ public class ScreenCaptureService extends Service {
                 OverlayService.setBoardFrameColor(0x6600C853);
                 confirmedGrid = startingGridFor(userSide);
                 observedStm = Side.WHITE;
+                saveGameState();
                 candidateGrid = null;
                 candidateRepeats = 0;
                 panelStatus("Calibrated · you play " + userSide);
@@ -316,44 +380,58 @@ public class ScreenCaptureService extends Service {
                 return;
             }
 
-            MoveAnalyzer.Result m = MoveAnalyzer.analyze(confirmedGrid, grid);
-            Log.i(TAG, "Move attempt: kind=" + m.kind + " mover=" + m.mover
-                    + " changes=" + m.changeCount);
+            // The same changed board was seen twice. Hide advice from the old
+            // position while the new position is being validated.
+            OverlayService.clearArrowsOnly();
+            currentArrows.clear();
+            lastDisplayedArrowFen = "";
+            panelEval("");
+            panelStatus("Validating new position…");
 
-            if (m.kind == MoveAnalyzer.Kind.UNKNOWN || m.mover == null) {
+            MoveReconstructor.Result reconstructed = MoveReconstructor.reconstruct(
+                    confirmedGrid, grid, observedStm, classifier.bootstrapSide());
+
+            if (reconstructed == null) {
+                // Never keep showing a move calculated for an old position after
+                // the board visibly changed but could not be reconstructed safely.
                 if (candidateRepeats >= 5) {
-                    char[][] forced = forceValidGrid(grid);
-                    if (forced != null) {
-                        confirmedGrid = forced;
-                        classifier.commitConfirmed(confirmedGrid, bmp, board);
-                        observedStm = userSide;
-                        candidateGrid = null;
-                        candidateRepeats = 0;
-                        panelStatus("Forced re-sync");
-                        if (observedStm == userSide) queryEngineAndRender(board, bmp);
-                    } else {
-                        panelStatus("Position unclear · " + m.changeCount + " changed");
-                    }
+                    OverlayService.clearArrowsOnly();
+                    currentArrows.clear();
+                    lastDisplayedArrowFen = "";
+                    panelEval("");
+                    panelStatus("Position unclear · arrows hidden · recalibrate if needed");
+                    candidateGrid = null;
+                    candidateRepeats = 0;
                 } else {
-                    panelStatus("Unclear change · " + m.changeCount + " sq");
+                    panelStatus("Checking move · " + candidateRepeats + "/5");
                 }
                 return;
             }
 
-            FenBuilder.Validation v = FenBuilder.validate(
-                    classifier.bootstrapSide() == Side.BLACK ? FenBuilder.flip(grid) : grid);
-            if (!v.ok) {
-                panelStatus("Position invalid (" + v.reason + ") · keeping previous");
+            char[][] nextGrid = reconstructed.grid;
+            FenBuilder.Validation validation = FenBuilder.validate(
+                    classifier.bootstrapSide() == Side.BLACK
+                            ? FenBuilder.flip(nextGrid) : nextGrid);
+            if (!validation.ok) {
+                OverlayService.clearArrowsOnly();
+                currentArrows.clear();
+                lastDisplayedArrowFen = "";
+                panelEval("");
+                panelStatus("Position rejected (" + validation.reason + ")");
+                candidateGrid = null;
+                candidateRepeats = 0;
                 return;
             }
 
-            confirmedGrid = grid;
+            confirmedGrid = nextGrid;
             classifier.commitConfirmed(confirmedGrid, bmp, board);
-            observedStm = m.mover == Side.WHITE ? Side.BLACK : Side.WHITE;
+            observedStm = reconstructed.nextToMove;
+            saveGameState();
             candidateGrid = null;
             candidateRepeats = 0;
 
-            panelStatus(m.mover + " played " + m.kind);
+            panelStatus("Move confirmed · " + reconstructed.plies
+                    + (reconstructed.plies == 1 ? " ply" : " plies"));
 
             if (observedStm == userSide) {
                 queryEngineAndRender(board, bmp);
@@ -361,8 +439,8 @@ public class ScreenCaptureService extends Service {
                 OverlayService.clearArrowsOnly();
                 currentArrows.clear();
                 lastDisplayedArrowFen = "";
-                panelStatus(observedStm + "'s turn — waiting");
                 panelEval("");
+                panelStatus(observedStm + "'s turn — waiting");
             }
         } catch (Exception e) {
             Log.w(TAG, "loop iter failed: " + e.getMessage(), e);
@@ -394,8 +472,6 @@ public class ScreenCaptureService extends Service {
             repushCurrentArrows(board);
             return;
         }
-        lastEngineFen = fen;
-
         int think = Prefs.thinkMs(getApplicationContext());
         int multiPv = Math.max(1, Math.min(3, Prefs.multiPv(getApplicationContext())));
         panelStatus("Thinking " + think + " ms…");
@@ -403,9 +479,14 @@ public class ScreenCaptureService extends Service {
             long t0 = System.currentTimeMillis();
             List<StockfishEngine.Pv> pvs = engine.topMoves(fen, think, multiPv);
             long dt = System.currentTimeMillis() - t0;
-            if (pvs.isEmpty()) { panelStatus("No legal move"); return; }
+            if (pvs.isEmpty()) {
+                lastEngineFen = fen;
+                panelStatus("No legal move");
+                return;
+            }
             currentArrows = buildArrows(pvs, board);
             lastDisplayedArrowFen = fen;
+            lastEngineFen = fen;
             OverlayService.pushArrows(currentArrows, boardBoundsOnScreen(board));
             StockfishEngine.Pv best = pvs.get(0);
             String evalStr = best.mate
@@ -448,7 +529,9 @@ public class ScreenCaptureService extends Service {
             }
             float sx = ox + (fx + 0.5f) * cellX, sy = oy + (fy + 0.5f) * cellY;
             float ex = ox + (tx + 0.5f) * cellX, ey = oy + (ty + 0.5f) * cellY;
-            String lbl = (i == 0 ? "★ " : "") + uci;
+            String moveText = uci.substring(0, 2) + "→" + uci.substring(2, 4)
+                    + (uci.length() > 4 ? "=" + Character.toUpperCase(uci.charAt(4)) : "");
+            String lbl = (i == 0 ? "★ BEST " : "#" + (i + 1) + " ") + moveText;
             float width = Math.max(8f, ARROW_WIDTHS[i] * Math.min(1.5f, cellAvg / 60f));
             out.add(new ArrowOverlayView.Arrow(sx, sy, ex, ey, ARROW_COLORS[i], width, lbl));
         }
@@ -545,6 +628,88 @@ public class ScreenCaptureService extends Service {
         if (p != null) p.setEval(s);
     }
 
+
+    private File classifierStateFile() {
+        return new File(getFilesDir(), "classifier_state.bin");
+    }
+
+    private File gameStateFile() {
+        return new File(getFilesDir(), "game_state.bin");
+    }
+
+    private void saveGameState() {
+        if (classifier == null || confirmedGrid == null || !classifier.isTrained()) return;
+        if (!classifier.saveState(classifierStateFile())) {
+            Log.w(TAG, "Could not persist visual classifier");
+            return;
+        }
+        File target = gameStateFile();
+        File tmp = new File(target.getAbsolutePath() + ".tmp");
+        try (DataOutputStream out = new DataOutputStream(
+                new BufferedOutputStream(new FileOutputStream(tmp)))) {
+            out.writeInt(GAME_STATE_MAGIC);
+            out.writeInt(userSide.ordinal());
+            out.writeInt(observedStm.ordinal());
+            for (int r = 0; r < 8; r++)
+                for (int f = 0; f < 8; f++)
+                    out.writeChar(confirmedGrid[r][f] == 0 ? '.' : confirmedGrid[r][f]);
+            out.flush();
+        } catch (Exception e) {
+            tmp.delete();
+            Log.w(TAG, "Could not persist current game", e);
+            return;
+        }
+        if (target.exists() && !target.delete()) { tmp.delete(); return; }
+        if (!tmp.renameTo(target)) tmp.delete();
+    }
+
+    private boolean restoreGameState() {
+        if (!classifier.restoreState(classifierStateFile())) return false;
+        File file = gameStateFile();
+        if (!file.isFile()) { classifier.reset(); return false; }
+        try (DataInputStream in = new DataInputStream(
+                new BufferedInputStream(new FileInputStream(file)))) {
+            if (in.readInt() != GAME_STATE_MAGIC) throw new java.io.IOException("bad game-state version");
+            int savedUser = in.readInt();
+            int savedStm = in.readInt();
+            if (savedUser != userSide.ordinal()
+                    || savedStm < 0 || savedStm >= Side.values().length
+                    || classifier.bootstrapSide() != userSide) {
+                classifier.reset();
+                return false;
+            }
+            char[][] restoredGrid = new char[8][8];
+            for (int r = 0; r < 8; r++)
+                for (int f = 0; f < 8; f++)
+                    restoredGrid[r][f] = in.readChar();
+            char[][] validationGrid = classifier.bootstrapSide() == Side.BLACK
+                    ? FenBuilder.flip(restoredGrid) : restoredGrid;
+            if (!FenBuilder.validate(validationGrid).ok) {
+                classifier.reset();
+                return false;
+            }
+            confirmedGrid = restoredGrid;
+            observedStm = Side.values()[savedStm];
+            candidateGrid = null;
+            candidateRepeats = 0;
+            lastEngineFen = "";
+            lastDisplayedArrowFen = "";
+            Log.i(TAG, "Restored saved mid-game position; side to move=" + observedStm);
+            return true;
+        } catch (Exception e) {
+            classifier.reset();
+            Log.w(TAG, "Saved game could not be restored", e);
+            return false;
+        }
+    }
+
+    private void deleteSavedGameState() {
+        classifierStateFile().delete();
+        gameStateFile().delete();
+        new File(getFilesDir(), "classifier_state.bin.tmp").delete();
+        new File(getFilesDir(), "game_state.bin.tmp").delete();
+    }
+
     private void setupVirtualDisplay() {
         DisplayMetrics dm = new DisplayMetrics();
         ((WindowManager) getSystemService(WINDOW_SERVICE))
@@ -619,12 +784,17 @@ public class ScreenCaptureService extends Service {
     }
 
     @Override public void onDestroy() {
+        saveGameState();
         if (worker != null) worker.removeCallbacksAndMessages(null);
         try { if (engine != null) engine.stop(); } catch (Exception ignored) {}
         if (virtualDisplay != null) virtualDisplay.release();
         if (reader != null) reader.close();
         if (projection != null) projection.stop();
         if (workerThread != null) workerThread.quitSafely();
+        if (captureWakeLock != null && captureWakeLock.isHeld()) {
+            try { captureWakeLock.release(); } catch (Exception ignored) {}
+        }
+        captureWakeLock = null;
         stopService(new Intent(this, com.opencheps.overlay.OverlayService.class));
         super.onDestroy();
     }

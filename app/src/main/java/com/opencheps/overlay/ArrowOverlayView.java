@@ -41,17 +41,19 @@ public class ArrowOverlayView extends View {
         super(ctx);
         stroke.setStyle(Paint.Style.STROKE);
         stroke.setStrokeCap(Paint.Cap.ROUND);
+        stroke.setStrokeJoin(Paint.Join.ROUND);
         shadow.setStyle(Paint.Style.STROKE);
         shadow.setStrokeCap(Paint.Cap.ROUND);
-        shadow.setColor(0x99000000);
+        shadow.setStrokeJoin(Paint.Join.ROUND);
+        shadow.setColor(0x88000000);
         head.setStyle(Paint.Style.FILL);
         frame.setStyle(Paint.Style.STROKE);
         frame.setStrokeWidth(5f);
         label.setColor(0xFFFFFFFF);
-        label.setTextSize(30f);
+        label.setTextSize(27f);
         label.setFakeBoldText(true);
         labelBg.setStyle(Paint.Style.FILL);
-        labelBg.setColor(0xCC000000);
+        labelBg.setColor(0xE61B2530);
     }
 
     public void setArrows(List<Arrow> a) {
@@ -81,6 +83,11 @@ public class ArrowOverlayView extends View {
         postInvalidate();
     }
 
+    private Paint centeredLabelPaint() {
+        label.setTextAlign(Paint.Align.CENTER);
+        return label;
+    }
+
     @Override protected void onDraw(Canvas c) {
         if (boardBounds != null) {
             frame.setColor(boardFrameColor);
@@ -96,7 +103,7 @@ public class ArrowOverlayView extends View {
             c.drawLine(a.sx, a.sy, a.ex, a.ey, stroke);
 
             double ang = Math.atan2(a.ey - a.sy, a.ex - a.sx);
-            float headLen = a.widthPx * 2.6f;
+            float headLen = Math.max(a.widthPx * 2.8f, 16f);
             float wing = (float) (Math.PI / 7);
             float lx = a.ex - (float) (Math.cos(ang - wing) * headLen);
             float ly = a.ey - (float) (Math.sin(ang - wing) * headLen);
@@ -113,8 +120,8 @@ public class ArrowOverlayView extends View {
                 float tx = (a.sx + a.ex) / 2f;
                 float ty = (a.sy + a.ey) / 2f;
                 float w = label.measureText(a.label) + 18f;
-                c.drawRoundRect(tx - w / 2, ty - 24, tx + w / 2, ty + 14, 10f, 10f, labelBg);
-                c.drawText(a.label, tx - (w - 18f) / 2f, ty + 8f, label);
+                c.drawRoundRect(tx - w / 2, ty - 21, tx + w / 2, ty + 13, 11f, 11f, labelBg);
+                c.drawText(a.label, tx, ty + 7f, centeredLabelPaint());
             }
         }
     }
