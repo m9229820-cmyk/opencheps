@@ -28,8 +28,9 @@ public class PieceClassifier {
     private float occupiedEdgeMin;
     private float pieceColorThreshold;
     private float frameChangeThreshold;
-    private float whitePieceLumAvg;
-    private float blackPieceLumAvg;
+    private final float[] emptySquareLum = new float[2];
+    private float whitePieceLumDeltaAvg;
+    private float blackPieceLumDeltaAvg;
     private boolean trained;
     private Side bootstrapSide;
 
@@ -92,17 +93,33 @@ public class PieceClassifier {
         labels = map;
         bootstrapSide = side;
 
-        float whiteSum = 0; int whiteN = 0;
-        float blackSum = 0; int blackN = 0;
+        // Learn the empty-board luminance independently for both square colours.
+        // This removes the old classifier's bias toward light/dark backgrounds.
+        float[] emptySum = new float[2];
+        int[] emptyN = new int[2];
+        for (int r = 2; r <= 5; r++) {
+            for (int f = 0; f < 8; f++) {
+                int parity = (r + f) & 1;
+                emptySum[parity] += samples[r * 8 + f].meanLum;
+                emptyN[parity]++;
+            }
+        }
+        for (int p = 0; p < 2; p++) {
+            emptySquareLum[p] = emptyN[p] == 0 ? 0.5f : emptySum[p] / emptyN[p];
+        }
+
+        float whiteDeltaSum = 0; int whiteN = 0;
+        float blackDeltaSum = 0; int blackN = 0;
         for (int i = 0; i < 64; i++) {
             char c = labels[i];
             if (c == '.') continue;
-            float lum = samples[i].meanLum;
-            if (Character.isUpperCase(c)) { whiteSum += lum; whiteN++; }
-            else                          { blackSum += lum; blackN++; }
+            int parity = ((i / 8) + (i % 8)) & 1;
+            float delta = samples[i].meanLum - emptySquareLum[parity];
+            if (Character.isUpperCase(c)) { whiteDeltaSum += delta; whiteN++; }
+            else                          { blackDeltaSum += delta; blackN++; }
         }
-        whitePieceLumAvg = whiteN > 0 ? whiteSum / whiteN : 0.7f;
-        blackPieceLumAvg = blackN > 0 ? blackSum / blackN : 0.3f;
+        whitePieceLumDeltaAvg = whiteN > 0 ? whiteDeltaSum / whiteN : 0.12f;
+        blackPieceLumDeltaAvg = blackN > 0 ? blackDeltaSum / blackN : -0.12f;
 
         previousFrame = samples;
         previousLabels = new char[64];
@@ -190,8 +207,10 @@ public class PieceClassifier {
     private char classifyOne(SquareSampler.Sample s, int r, int f) {
         if (s.edgeEnergy < pieceColorThreshold) return '.';
 
-        float distWhite = Math.abs(s.meanLum - whitePieceLumAvg);
-        float distBlack = Math.abs(s.meanLum - blackPieceLumAvg);
+        int parity = (r + f) & 1;
+        float pieceContrast = s.meanLum - emptySquareLum[parity];
+        float distWhite = Math.abs(pieceContrast - whitePieceLumDeltaAvg);
+        float distBlack = Math.abs(pieceContrast - blackPieceLumDeltaAvg);
         boolean isWhitePiece = distWhite < distBlack;
 
         boolean light = ((r + f) & 1) == 0;
