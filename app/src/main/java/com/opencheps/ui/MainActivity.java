@@ -72,7 +72,7 @@ public class MainActivity extends AppCompatActivity {
 
         SharedPreferences sp = Prefs.get(this);
         int think = sp.getInt(Prefs.KEY_THINK_MS, 1500);
-        int pv    = sp.getInt(Prefs.KEY_MULTIPV, 3);
+        int pv    = sp.getInt(Prefs.KEY_MULTIPV, 1);
         String side = sp.getString(Prefs.KEY_USER_SIDE, "w");
 
         thinkBar.setMax(3000);
