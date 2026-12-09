@@ -365,8 +365,8 @@ public class ScreenCaptureService extends Service {
             candidateGrid = null;
             candidateRepeats = 0;
 
-            panelStatus("Move confirmed · " + reconstructed.plies + " ply"
-                    + (reconstructed.plies == 1 ? "" : "ies"));
+            panelStatus("Move confirmed · " + reconstructed.plies
+                    + (reconstructed.plies == 1 ? " ply" : " plies"));
 
             if (observedStm == userSide) {
                 queryEngineAndRender(board, bmp);
