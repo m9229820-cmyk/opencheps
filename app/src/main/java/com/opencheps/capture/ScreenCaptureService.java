@@ -54,8 +54,8 @@ public class ScreenCaptureService extends Service {
     public static final String EXTRA_USER_SIDE   = "user_side";
     public static final String ACTION_STOP       = "com.opencheps.STOP";
 
-    private static final int[]   ARROW_COLORS = { 0xFF00C853, 0xFFFFB300, 0xFF29B6F6 };
-    private static final float[] ARROW_WIDTHS = { 18f, 13f, 10f };
+    private static final int[]   ARROW_COLORS = { 0xFF24C982, 0xFFFFC45C, 0xFF58BDEB };
+    private static final float[] ARROW_WIDTHS = { 15f, 10f, 8f };
     private static final long    SAMPLE_PERIOD_MS = 500;
     private static final int     LOST_BOARD_THRESHOLD = 8;
 
@@ -316,6 +316,14 @@ public class ScreenCaptureService extends Service {
                 return;
             }
 
+            // The same changed board was seen twice. Hide advice from the old
+            // position while the new position is being validated.
+            OverlayService.clearArrowsOnly();
+            currentArrows.clear();
+            lastDisplayedArrowFen = "";
+            panelEval("");
+            panelStatus("Validating new position…");
+
             MoveReconstructor.Result reconstructed = MoveReconstructor.reconstruct(
                     confirmedGrid, grid, observedStm, classifier.bootstrapSide());
 
@@ -453,7 +461,9 @@ public class ScreenCaptureService extends Service {
             }
             float sx = ox + (fx + 0.5f) * cellX, sy = oy + (fy + 0.5f) * cellY;
             float ex = ox + (tx + 0.5f) * cellX, ey = oy + (ty + 0.5f) * cellY;
-            String lbl = (i == 0 ? "★ " : "") + uci;
+            String moveText = uci.substring(0, 2) + "→" + uci.substring(2, 4)
+                    + (uci.length() > 4 ? "=" + Character.toUpperCase(uci.charAt(4)) : "");
+            String lbl = (i == 0 ? "★ BEST " : "#" + (i + 1) + " ") + moveText;
             float width = Math.max(8f, ARROW_WIDTHS[i] * Math.min(1.5f, cellAvg / 60f));
             out.add(new ArrowOverlayView.Arrow(sx, sy, ex, ey, ARROW_COLORS[i], width, lbl));
         }
